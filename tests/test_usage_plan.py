@@ -3,11 +3,12 @@
 usage-plan.sh를 대역 조회 스크립트로 확인한다. 네트워크와 실제 CLI는 부르지 않는다.
 """
 
+import json
 import re
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -64,8 +65,10 @@ class UsagePlanTests(unittest.TestCase):
         }
         self.write_default_sources()
 
-    def write_source(self, name, stdout="", exit_code=0, stderr=""):
+    def write_source(self, name, stdout="", exit_code=0, stderr="", required_arg=None):
         lines = ["#!/bin/sh"]
+        if required_arg:
+            lines.append(f'[ "$1" = "{required_arg}" ] || exit 2')
         if stdout:
             lines += ["cat <<'EOF'", stdout, "EOF"]
         if stderr:
@@ -87,10 +90,21 @@ class UsagePlanTests(unittest.TestCase):
             "Current week (all models) :\n"
             f"  20% used, Resets {SHORT_MONTHS[r['claude'].month - 1]} {r['claude'].day} at 7pm (Asia/Seoul)",
         )
-        self.write_source(
-            "agy-print-usage.sh",
-            f"Gemini 4 Argon    Gemini 4 Argon Weekly Limit    91%    {r['gemini']:%Y-%m-%d %H:%M} KST",
-        )
+        self.gemini_weekly = {
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "remaining_fraction": 0.93841684,
+            "reset_time": r["gemini"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self.write_gemini([
+            {"name": "Claude and GPT models", "buckets": [
+                dict(self.gemini_weekly, id="3p-weekly", remaining_fraction=0.71),
+            ]},
+            {"name": "Gemini Models", "buckets": [
+                dict(self.gemini_weekly, id="gemini-5h", window="5h", remaining_fraction=1),
+                self.gemini_weekly,
+            ]},
+        ])
         self.write_source(
             "muse-usage.sh",
             "Subscription · Muse Code Everyday Usage\n"
@@ -102,6 +116,12 @@ class UsagePlanTests(unittest.TestCase):
     def write_grok_bot(self, summary):
         self.write_source("grok-bot-cursor-usage.sh", summary)
 
+    def write_gemini(self, groups):
+        self.write_source(
+            "agy-print-usage.sh", json.dumps({"command": {"data": {"groups": groups}}}),
+            required_arg="--output-format-json",
+        )
+
     def run_plan(self):
         return subprocess.run(
             [str(self.root / "usage-plan.sh"), "--timeout", "5"],
@@ -112,6 +132,99 @@ class UsagePlanTests(unittest.TestCase):
 
     def entries(self, stdout):
         return [line for line in stdout.splitlines() if "(소진계획: " in line]
+
+    def test_gemini_uses_the_weekly_quota_and_its_local_reset(self):
+        result = self.run_plan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reset = self.resets["gemini"].astimezone()
+        self.assertIn(
+            f"-   제미나 (소진계획: `________ 6%u`, `{korean_date(reset)}_오후1시`, "
+            f"`resets {reset:%Y-%m-%d %H:%M %Z}`)", self.entries(result.stdout),
+        )
+
+    def test_gemini_accepts_model_specific_weekly_limits_without_a_model_list(self):
+        reset = self.resets["gemini"].astimezone()
+        same_minute = reset.replace(second=45).astimezone(timezone.utc).isoformat()
+        self.write_gemini([
+            {"name": "Gemini 4 Argon", "buckets": [
+                dict(self.gemini_weekly, id="argon", remaining_fraction=0),
+            ]},
+            {"name": "Renamed group", "buckets": [
+                dict(self.gemini_weekly, id="gemini-another-weekly", remaining_fraction=1, reset_time=same_minute),
+            ]},
+        ])
+        result = self.run_plan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = next(line for line in self.entries(result.stdout) if line.startswith("-   제미나 "))
+        self.assertIn("100%u, 0%u`", row)
+        self.assertEqual(row.count(f"resets {reset:%Y-%m-%d %H:%M %Z}"), 1)
+
+    def test_gemini_mixed_resets_stay_paired_with_usage(self):
+        first = self.resets["gemini"].astimezone()
+        second = (self.resets["gemini"] + timedelta(days=1)).astimezone()
+        for resets in ((first, first, second), (first, second, first)):
+            with self.subTest(resets=resets):
+                buckets = [
+                    dict(
+                        self.gemini_weekly, id=f"gemini-{i}",
+                        remaining_fraction=remaining, reset_time=reset.isoformat(),
+                    )
+                    for i, (remaining, reset) in enumerate(zip((0.9, 0.8, 0.7), resets))
+                ]
+                self.write_gemini([{"name": "Gemini Models", "buckets": buckets}])
+                result = self.run_plan()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                korean = ", ".join(f"{korean_date(reset)}_오후1시" for reset in resets)
+                detail = ", ".join(reset.strftime("resets %Y-%m-%d %H:%M %Z") for reset in resets)
+                self.assertIn(
+                    f"-   제미나 (소진계획: `10%u, 20%u, 30%u`, `{korean}`, `{detail}`)",
+                    self.entries(result.stdout),
+                )
+
+    def test_gemini_keeps_only_displayable_weekly_limits(self):
+        other_buckets = [
+            dict(self.gemini_weekly, id="gemini-inactive", disabled=True, remaining_fraction=0),
+            {"id": "gemini-credits", "window": "weekly", "remaining_amount": 0},
+            {"id": "gemini-no-reset", "window": "weekly", "remaining_fraction": 0.5},
+            dict(self.gemini_weekly, id="gemini-empty-reset", reset_time=""),
+            dict(self.gemini_weekly, id="gemini-unset-reset", reset_time="1970-01-01T00:00:00Z"),
+            dict(self.gemini_weekly, id="gemini-unset-local", reset_time="1970-01-01T09:00:00+09:00"),
+            dict(self.gemini_weekly, id="gemini-no-fraction", remaining_fraction=None),
+        ]
+        self.write_gemini([{"name": "Gemini Models", "buckets": [*other_buckets, self.gemini_weekly]}])
+        result = self.run_plan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = next(line for line in self.entries(result.stdout) if line.startswith("-   제미나 "))
+        self.assertIn("`________ 6%u`", row)
+
+        self.write_gemini([{"name": "Gemini Models", "buckets": other_buckets}])
+        result = self.run_plan()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.strip(), "Error: Antigravity did not return a Gemini weekly limit.")
+
+    def test_missing_gemini_weekly_limit_has_a_stable_error(self):
+        for reset in ("2026-12-02T21:25:09Z", "2026-12-02T21:55:09Z"):
+            with self.subTest(reset=reset):
+                self.write_gemini([
+                    {"name": "Gemini Models", "buckets": [
+                        dict(self.gemini_weekly, id="gemini-5h", window="5h", reset_time=reset),
+                    ]},
+                    {"name": "Claude and GPT models", "buckets": [dict(self.gemini_weekly, id="3p-weekly")]},
+                ])
+                result = self.run_plan()
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.strip(), "Error: Antigravity did not return a Gemini weekly limit.")
+
+    def test_invalid_gemini_weekly_data_fails_the_plan(self):
+        for invalid in ({"remaining_fraction": "94%"}, {"remaining_fraction": 1.1}, {"reset_time": "unknown"}):
+            with self.subTest(invalid=invalid):
+                self.write_gemini([{"name": "Gemini Models", "buckets": [dict(self.gemini_weekly, **invalid)]}])
+                result = self.run_plan()
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.strip(), "Error: Antigravity returned invalid Gemini weekly usage data.")
 
     def test_grok_bot_row_drops_fraction_and_keeps_order(self):
         result = self.run_plan()

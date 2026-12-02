@@ -73,7 +73,7 @@ codex_pid=$!
 "$script_dir/claude-usage.sh" --summary --timeout "$timeout" \
   >"$work/claude" 2>"$work/claude.err" &
 claude_pid=$!
-"$script_dir/agy-print-usage.sh" \
+"$script_dir/agy-print-usage.sh" --output-format-json \
   >"$work/gemini" 2>"$work/gemini.err" &
 gemini_pid=$!
 "$script_dir/muse-usage.sh" \
@@ -102,11 +102,13 @@ if [[ "$codex_ec" -ne 0 || "$claude_ec" -ne 0 || "$gemini_ec" -ne 0 || "$muse_ec
 fi
 
 python3 - "$work/codex" "$work/claude" "$work/gemini" "$work/muse" "$work/grokbot" <<'PY'
+import json
 import math
 import re
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 WEEKDAYS = "월화수목금토일"
 SHORT_MONTHS = {
     "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
@@ -129,13 +131,6 @@ GROK_BOT_RE = re.compile(
 CLAUDE_RESET_RE = re.compile(
     r"Resets (?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2})(?:, (?P<year>\d{4}))? at "
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?P<ampm>am|pm) \([^)]*\)"
-)
-GEMINI_ARGON_RE = re.compile(
-    r"^Gemini 4 Argon\s+Gemini 4 Argon Weekly Limit\s+(?P<left>\d+)%\s+"
-    r"(?:(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)|"
-    r"(?P<reset>(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2}) "
-    r"(?P<hour>\d{2}):(?P<minute>\d{2}) \S+))$",
-    re.MULTILINE,
 )
 MUSE_RESET_RE = re.compile(
     r"Resets (?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}) at "
@@ -197,15 +192,15 @@ def format_korean_reset(moment):
     return f"{format_korean_date(rounded)}_{period}{clock}시"
 
 
-def format_korean_resets(moments):
-    texts = []
-    for moment in moments:
-        text = format_korean_reset(moment)
-        if text not in texts:
-            texts.append(text)
-    if not texts:
+def join_reset_labels(labels, *, keep_pairs):
+    if not labels:
         raise RuntimeError("A reset time is missing.")
-    return ", ".join(texts)
+    unique = dict.fromkeys(labels)
+    # A shared reset fits in one label. Mixed Gemini resets follow their usage values.
+    # 공통 초기화 시각은 한 번 적고, 서로 다른 Gemini 시각은 사용률 순서대로 적는다.
+    if keep_pairs and len(unique) > 1:
+        return ", ".join(labels)
+    return ", ".join(unique)
 
 
 def usage_field(numbers):
@@ -280,27 +275,39 @@ def parse_claude(text, now):
     return numbers, reset_text, moments
 
 
-def parse_gemini(text, now):
-    match = GEMINI_ARGON_RE.search(text)
-    if match is None:
-        raise RuntimeError(f"Could not parse the Gemini 4 Argon summary: {text!r}")
-    if match.group("iso") is not None:
-        local_dt = datetime.fromisoformat(match.group("iso").replace("Z", "+00:00")).astimezone()
-        reset_text = f"resets {local_dt.strftime('%Y-%m-%d %H:%M %Z')}"
-        moment = local_dt.replace(tzinfo=None, second=0, microsecond=0)
-    else:
-        reset_text = f"resets {match.group('reset')}"
-        moment = wall_clock(
-            int(match.group("year")),
-            int(match.group("month")),
-            int(match.group("day")),
-            int(match.group("hour")),
-            int(match.group("minute")),
-            now,
-        )
-    # Gemini 4 Argon 요약은 남은 비율이다. 클로드와 같이 사용한 비율로 적는다.
-    used = 100 - int(match.group("left"))
-    return [str(used)], reset_text, [moment]
+def parse_gemini(text):
+    numbers = []
+    resets = []
+    try:
+        for group in json.loads(text)["command"]["data"]["groups"]:
+            gemini_group = group.get("name", "").casefold().startswith("gemini")
+            for bucket in group["buckets"]:
+                # Read the quota window independently of model names and display labels.
+                # 모델명이나 표시 문구에 의존하지 않고 한도의 집계 기간을 읽는다.
+                if not gemini_group and not bucket.get("id", "").startswith("gemini-"):
+                    continue
+                if bucket.get("window") != "weekly" or bucket.get("disabled"):
+                    continue
+                remaining = bucket.get("remaining_fraction")
+                reset_time = bucket.get("reset_time")
+                if remaining is None or reset_time in (None, ""):
+                    continue
+                reset = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
+                # Antigravity also uses the Unix epoch for an unset reset time.
+                # Antigravity는 초기화 일정이 비어 있을 때 유닉스 에포크를 반환하기도 한다.
+                if reset == UNIX_EPOCH:
+                    continue
+                if type(remaining) not in (int, float) or not 0 <= remaining <= 1 or reset.tzinfo is None:
+                    raise ValueError
+                numbers.append(str(100 - round(remaining * 100)))
+                resets.append(reset.astimezone())
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError("Antigravity returned invalid Gemini weekly usage data.") from error
+    if not numbers:
+        raise RuntimeError("Antigravity did not return a Gemini weekly limit.")
+    reset_labels = [reset.strftime("resets %Y-%m-%d %H:%M %Z") for reset in resets]
+    moments = [reset.replace(tzinfo=None, second=0, microsecond=0) for reset in resets]
+    return numbers, join_reset_labels(reset_labels, keep_pairs=True), moments
 
 
 def parse_muse(text, now):
@@ -334,9 +341,12 @@ def render(now, entries):
     entries = sorted(entries, key=lambda entry: max(entry[3]), reverse=True)
     for name, numbers, reset_text, moments in entries:
         lines.append("")
+        korean_resets = join_reset_labels(
+            [format_korean_reset(moment) for moment in moments], keep_pairs=(name == "제미나"),
+        )
         lines.append(
             f"-   {name} (소진계획: `{usage_field(numbers)}`, "
-            f"`{format_korean_resets(moments)}`, `{reset_text}`)"
+            f"`{korean_resets}`, `{reset_text}`)"
         )
     return "\n".join(lines)
 
@@ -347,7 +357,7 @@ def main():
     entries = [
         ("코덱스",) + parse_codex(codex, now),
         ("클로드",) + parse_claude(claude, now),
-        ("제미나",) + parse_gemini(gemini, now),
+        ("제미나",) + parse_gemini(gemini),
         ("뮤으즈",) + parse_muse(muse, now),
         ("그록봇",) + parse_grok_bot(grokbot, now),
     ]
