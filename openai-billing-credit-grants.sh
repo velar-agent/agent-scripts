@@ -6,12 +6,12 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: openai-billing-credit-grants.sh [--json | --table]
+Usage: openai-billing-credit-grants.sh [--json | --summary | --table]
 
-Show each grant's expiration date, usage percentage, USD used and USD granted.
-Usage is calculated from the unrounded amounts for each grant. The total covers
-all issued grants. Dates use the local time zone. The default output is JSON.
-Use --table to display the grants as a table.
+Print the complete JSON response from the OpenAI billing API (default, --json).
+Use --summary for calculated usage as JSON or --table for a tabular summary.
+Both summaries show local expiration dates and calculate usage from the unrounded
+amounts for each grant. The total covers all issued grants.
 
 OPENAI_SESSION_KEY  OpenAI Platform dashboard session key.
 OPENAI_ORG_ID       Optional ID of the organization to query.
@@ -50,6 +50,7 @@ for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --json) format=json ;;
+    --summary) format=summary ;;
     --table) format=table ;;
     -*)
       printf -v option '%q' "${arg%%=*}"
@@ -127,15 +128,29 @@ http_status=$(
 python3 - "$body" "$format" "$http_status" <<'PY'
 import json
 import re
+import signal
 import sys
 import time
 from datetime import date
 from decimal import Decimal
 
+# Let consumers such as head close the output pipe normally.
+# head 같은 명령이 출력 파이프를 닫으면 SIGPIPE로 종료한다.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
-def read_response(stream, status):
+
+def reject_nonfinite_number(value):
+    raise ValueError(f"Invalid JSON number: {value}")
+
+
+def parse_response(body, status, output_format):
+    # Raw output only needs numeric syntax validation, even for very large numbers.
+    # 원본 출력에서는 큰 숫자도 계산용 값으로 변환하지 않고 문법만 확인한다.
+    raw = status == "200" and output_format == "json"
+    parse_int, parse_float = (str, str) if raw else (int, Decimal)
     try:
-        data = json.load(stream, parse_float=Decimal)
+        data = json.loads(body.decode("utf-8"), parse_int=parse_int, parse_float=parse_float,
+                          parse_constant=reject_nonfinite_number)
     except ValueError:
         if status == "200":
             raise ValueError("OpenAI returned an invalid JSON response.") from None
@@ -234,12 +249,18 @@ def print_table(result):
 
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as response:
-        result = report(read_response(response, sys.argv[3]))
-    if sys.argv[2] == "json":
-        print(json.dumps(result, default=float, allow_nan=False, indent=2))
+    response_path, output_format, status = sys.argv[1:]
+    with open(response_path, "rb") as response:
+        body = response.read()
+    payload = parse_response(body, status, output_format)
+    if output_format == "json":
+        sys.stdout.buffer.write(body)
     else:
-        print_table(result)
+        result = report(payload)
+        if output_format == "summary":
+            print(json.dumps(result, default=float, allow_nan=False, indent=2))
+        else:
+            print_table(result)
 except (KeyError, TypeError, ValueError, ArithmeticError, OSError) as error:
     sys.exit(f"Error: Could not read OpenAI credit grants: {error}")
 PY

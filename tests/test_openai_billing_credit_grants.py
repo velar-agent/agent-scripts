@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -10,11 +11,12 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "openai-billing-credit-grants.sh"
 MOCK_CURL = """#!/usr/bin/env python3
 import os
+import shutil
 import sys
 from pathlib import Path
 
 Path(os.environ["HEADERS_FILE"]).write_text(sys.stdin.read())
-Path(sys.argv[sys.argv.index("--output") + 1]).write_text(os.environ["RESPONSE_BODY"])
+shutil.copyfile(os.environ["RESPONSE_FILE"], sys.argv[sys.argv.index("--output") + 1])
 print(os.environ["HTTP_STATUS"], end="")
 """
 
@@ -33,28 +35,70 @@ class BillingCreditGrantsTests(unittest.TestCase):
         self.dotenv = self.directory / ".env"
         self.dotenv.write_text("export OPENAI_SESSION_KEY='test-key' # test credential\n")
 
-    def run_cli(self, body, *options, status=200, **settings):
+    def run_cli(self, body, *options, status=200, binary=False, stdout=subprocess.PIPE, **settings):
+        response_file = self.directory / "response.json"
+        if not isinstance(body, (str, bytes)):
+            body = json.dumps(body)
+        response_file.write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
         env = os.environ.copy()
         for key in ("OPENAI_SESSION_KEY", "OPENAI_ORG_ID"):
             env.pop(key, None)
         env.update(
             PATH=str(self.directory) + os.pathsep + env["PATH"], TZ="UTC",
             HEADERS_FILE=str(self.headers), HTTP_STATUS=str(status),
-            RESPONSE_BODY=body if isinstance(body, str) else json.dumps(body), **settings,
+            RESPONSE_FILE=str(response_file), **settings,
         )
         return subprocess.run(
             [self.script, *options], env=env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=10,
+            stdout=stdout, stderr=subprocess.PIPE, text=not binary, timeout=10,
         )
 
-    def test_json_and_table_report_each_grant_and_only_sum_issued_credit(self):
+    def test_default_and_json_return_the_entire_response_verbatim(self):
+        body = (
+            '{\r\n  "object": "credit_summary", "total_available": 1.23000000000000000001,\r\n'
+            '  "grants": {"object":"list", "data":[{"id":"g1", "expires_at":null, "extra":true}]},\r\n'
+            '  "metadata": {"labels":["크레딧", null]}\r\n}'
+        )
+        for options in ((), ("--json",)):
+            with self.subTest(options=options):
+                result = self.run_cli(body, *options, binary=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, body.encode("utf-8"))
+
+    def test_raw_preserves_numbers_beyond_python_numeric_limits(self):
+        body = "[" + "7" * 5000 + ",1e9999999999999999999999999]"
+        result = self.run_cli(body, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, body)
+
+    def test_closed_output_pipe_exits_quietly(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = self.run_cli({"grants": {"data": []}}, stdout=pipe)
+        self.assertEqual(result.returncode, 128 + signal.SIGPIPE)
+        self.assertEqual(result.stderr, "")
+
+    def test_only_summary_formats_require_grants_data(self):
+        body = '{"credits":{"items":[]},"version":2}'
+        raw = self.run_cli(body)
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertEqual(raw.stdout, body)
+        for option in ("--summary", "--table"):
+            with self.subTest(option=option):
+                result = self.run_cli(body, option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("grants.data", result.stderr)
+
+    def test_summary_and_table_report_each_grant_and_only_sum_issued_credit(self):
         body = {"grants": {"data": [
             {"effective_at": 0, "expires_at": 86400, "grant_amount": 20, "used_amount": 5},
             {"effective_at": 86400, "grant_amount": 80, "used_amount": 0},
             {"effective_at": 172800, "expires_at": None, "grant_amount": 1000, "used_amount": 0,
              "is_scheduled": True},
         ]}}
-        result = self.run_cli(body, OPENAI_ORG_ID="org-test")
+        result = self.run_cli(body, "--summary", OPENAI_ORG_ID="org-test")
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["total"], {"granted_usd": 100, "used_usd": 5, "used_percent": 5})
@@ -96,10 +140,21 @@ class BillingCreditGrantsTests(unittest.TestCase):
 
     def test_invalid_timestamp_identifies_the_field(self):
         grant = {"effective_at": 0, "expires_at": "tomorrow", "grant_amount": 5, "used_amount": 0}
-        result = self.run_cli({"grants": {"data": [grant]}})
+        result = self.run_cli({"grants": {"data": [grant]}}, "--summary")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertIn("Expected a finite number for expires_at", result.stderr)
+
+    def test_malformed_json_success_has_empty_stdout(self):
+        for body in (
+            "<html>unexpected response</html>", '{"total_used": NaN}',
+            "{}".encode("utf-8-sig"), '{"a":1}'.encode("utf-16-le"), b'{"a":"\xff"}',
+        ):
+            with self.subTest(body=body):
+                result = self.run_cli(body)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("invalid JSON response", result.stderr)
 
     def test_http_errors_identify_cause_without_echoing_response_message(self):
         for status, body, detail in (
@@ -111,6 +166,7 @@ class BillingCreditGrantsTests(unittest.TestCase):
             with self.subTest(status=status):
                 result = self.run_cli(body, status=status)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
                 self.assertIn(f"HTTP {status}", result.stderr)
                 self.assertIn(detail, result.stderr)
                 self.assertNotIn("private request details", result.stderr)
