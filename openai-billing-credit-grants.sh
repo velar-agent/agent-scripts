@@ -10,7 +10,7 @@ Usage: openai-billing-credit-grants.sh [--json | --summary | --table]
 
 Print the complete JSON response from the OpenAI billing API (default, --json).
 Use --summary for calculated usage as JSON or --table for a tabular summary.
-Both summaries show local expiration dates and calculate usage from the unrounded
+Both summaries show KST expiration dates and calculate usage from the unrounded
 amounts for each grant. The total covers all issued grants.
 
 OPENAI_SESSION_KEY  OpenAI Platform dashboard session key.
@@ -131,12 +131,16 @@ import re
 import signal
 import sys
 import time
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 # Let consumers such as head close the output pipe normally.
 # head 같은 명령이 출력 파이프를 닫으면 SIGPIPE로 종료한다.
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+# Report dates and times in Korea Standard Time regardless of the system time zone. KST has no DST.
+# 시스템 시간대와 관계없이 한국 표준시(KST)로 날짜와 시각을 표시한다. KST에는 일광 절약 시간이 없다.
+KST = timezone(timedelta(hours=9))
 
 
 def reject_nonfinite_number(value):
@@ -179,8 +183,18 @@ def number(grant, key):
     return Decimal(value)
 
 
-def local_date(timestamp):
-    return date.fromtimestamp(float(timestamp)).isoformat()
+def kst_datetime(timestamp):
+    # Drop fractional seconds so times match the second-resolution ISO-8601 used by the other services.
+    # 다른 서비스의 초 단위 ISO-8601과 맞도록 소수 초는 버린다.
+    return datetime.fromtimestamp(float(timestamp), KST).replace(microsecond=0)
+
+
+def kst_date(timestamp):
+    return kst_datetime(timestamp).date().isoformat()
+
+
+def kst_time(timestamp):
+    return kst_datetime(timestamp).isoformat()
 
 
 def usage(used, granted):
@@ -217,9 +231,10 @@ def report(payload):
             else:
                 state = "Available"
         rows.append({
-            "received": local_date(grant["effective_at"]),
+            "received": kst_date(grant["effective_at"]),
             "state": state,
-            "expires": local_date(expires) if expires is not None else None,
+            "expires": kst_date(expires) if expires is not None else None,
+            "expires_at": kst_time(expires) if expires is not None else None,
             **usage(used, granted),
         })
     total = usage(total_used, total_granted) if total_granted > 0 else None

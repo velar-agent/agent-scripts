@@ -46,8 +46,9 @@ class BillingCreditGrantsTests(unittest.TestCase):
         env.update(
             PATH=str(self.directory) + os.pathsep + env["PATH"], TZ="UTC",
             HEADERS_FILE=str(self.headers), HTTP_STATUS=str(status),
-            RESPONSE_FILE=str(response_file), **settings,
+            RESPONSE_FILE=str(response_file),
         )
+        env.update(settings)
         return subprocess.run(
             [self.script, *options], env=env, stdin=subprocess.DEVNULL,
             stdout=stdout, stderr=subprocess.PIPE, text=not binary, timeout=10,
@@ -102,13 +103,38 @@ class BillingCreditGrantsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["total"], {"granted_usd": 100, "used_usd": 5, "used_percent": 5})
-        self.assertEqual([(g["state"], g["expires"], g["used_percent"]) for g in report["grants"]],
-                         [("Pending", None, 0), ("Available", None, 0), ("Expired", "1970-01-02", 25)])
+        self.assertEqual(
+            [(g["state"], g["expires"], g["expires_at"], g["used_percent"]) for g in report["grants"]],
+            [("Pending", None, None, 0), ("Available", None, None, 0),
+             ("Expired", "1970-01-02", "1970-01-02T09:00:00+09:00", 25)])
         self.assertEqual(self.headers.read_text().splitlines(),
                          ["Authorization: Bearer test-key", "OpenAI-Organization: org-test"])
         table = self.run_cli(body, "--table")
         self.assertEqual(table.returncode, 0, table.stderr)
         self.assertIn("25.00%", table.stdout)
+
+    def test_summary_reports_kst_expiration_time_regardless_of_system_time_zone(self):
+        # 1797119087 is 2026-12-12T23:44:47Z, so a system-local date would be a day early in UTC or EST.
+        # States are not asserted because these grants expire on 2026-12-13.
+        body = {"grants": {"data": [
+            {"effective_at": 1794527087, "expires_at": 1797119087.0, "grant_amount": 10, "used_amount": 1},
+            {"effective_at": 1794527087.5, "expires_at": 1797119087.75, "grant_amount": 10,
+             "used_amount": 1},
+        ]}}
+        for time_zone in ("UTC0", "EST5", "KST-9"):
+            with self.subTest(time_zone=time_zone):
+                result = self.run_cli(body, "--summary", TZ=time_zone)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                grants = json.loads(result.stdout)["grants"]
+                self.assertEqual([(g["received"], g["expires"], g["expires_at"]) for g in grants],
+                                 [("2026-11-13", "2026-12-13", "2026-12-13T08:44:47+09:00")] * 2)
+                # The table keeps its columns and shows only the KST date.
+                table = self.run_cli(body, "--table", TZ=time_zone)
+                self.assertEqual(table.returncode, 0, table.stderr)
+                lines = table.stdout.splitlines()
+                self.assertEqual(lines[1].split(), "Received State Expires Usage Used Granted".split())
+                self.assertEqual([line.split()[2] for line in lines[2:]], ["2026-12-13"] * 2)
+                self.assertNotIn("08:44:47", table.stdout)
 
     def test_invisible_characters_and_embedded_hash_fail_before_request(self):
         installed = subprocess.check_output(["locale", "-a"], text=True).splitlines()

@@ -43,6 +43,6 @@ env -u OPENAI_SESSION_KEY -u OPENAI_ORG_ID ./openai-billing-credit-grants.sh </d
 
 이전에 옵션 없이 또는 `--json`으로 요약 JSON을 읽던 자동화에는 `--summary`를 지정하세요. 같은 요약을 표로 보려면 `--table`을 사용하세요. 두 요약 형식은 `grants.data[]`의 지급 내역으로 만료일과 사용률을 계산합니다.
 
-요약 JSON의 `total.used_percent`는 만료분을 포함한 지급 완료 건의 총사용액을 총지급액으로 나눈 백분율입니다. 지급 예정(`Pending`) 건은 합계에서 제외합니다. 각 건의 사용률은 `grants[].used_percent`, 적용 시작일과 만료일은 각각 `grants[].received`, `grants[].expires`에 표시됩니다. 지급 예정 건의 시작일은 미래일 수 있고, API가 만료일을 제공하지 않으면 만료일은 `null`입니다.
+요약 JSON의 `total.used_percent`는 만료분을 포함한 지급 완료 건의 총사용액을 총지급액으로 나눈 백분율입니다. 지급 예정(`Pending`) 건은 합계에서 제외합니다. 각 건의 사용률은 `grants[].used_percent`, 적용 시작일과 만료일은 각각 `grants[].received`, `grants[].expires`에 표시됩니다. 만료 시각은 `grants[].expires_at`에 한국 표준시(KST) ISO-8601 문자열로 초 단위까지 표시됩니다(예: `2026-12-13T08:44:47+09:00`). 두 날짜도 KST 기준입니다. 지급 예정 건의 시작일은 미래일 수 있고, API가 만료일을 제공하지 않으면 `grants[].expires`와 `grants[].expires_at`은 `null`입니다.
 
 HTTP 401이면 로그인된 결제 페이지를 새로고침해 현재 세션 키로 갱신하세요. HTTP 403이면 선택한 조직 ID와 해당 계정의 결제 조회 권한을 확인하세요.
